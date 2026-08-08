@@ -1,0 +1,1394 @@
+#!/usr/bin/env python3
+"""ccdu - a `du` for Claude Code session activity.
+
+Reports how much Claude Code work happened under each working directory,
+rolled up the directory tree like du(1).
+
+Two data tiers, because Claude Code deletes transcripts after
+`cleanupPeriodDays` (default 30):
+
+  tier 1  $CLAUDE_CONFIG_DIR/projects/<encoded-cwd>/<session>.jsonl
+          full detail: tokens, context sizes, durations, prompts
+  tier 2  $CLAUDE_CONFIG_DIR/history.jsonl
+          survives cleanup, but only knows sessions, prompts and timestamps
+
+Stdlib only. See --help.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import statistics
+import sys
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Iterable, Iterator, Sequence
+
+__version__ = "1.0"
+
+PROG = "ccdu"
+
+# Rendered when a metric is genuinely zero vs. when this tier cannot supply it.
+ZERO = "-"
+NODATA = "·"  # middle dot
+
+# Marks a figure that includes tier-2 (history.jsonl) contributions.
+APPROX = "·"
+
+
+# --------------------------------------------------------------------------
+# 1. time
+# --------------------------------------------------------------------------
+
+# NOTE: lowercase m is MINUTES so that `--idle-gap 15m` reads naturally.
+# Uppercase M is months. `min` and `mo` are accepted as unambiguous spellings.
+_UNITS = {
+    "s": 1.0,
+    "sec": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "d": 86400.0,
+    "w": 604800.0,
+    "M": 2592000.0,  # 30 days
+    "mo": 2592000.0,
+    "y": 31536000.0,  # 365 days
+}
+_REL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([A-Za-z]+)$")
+
+
+def parse_duration(spec: str) -> float:
+    """Parse a duration like '15m', '4w', '1.5h', '6M' into seconds.
+
+    >>> parse_duration("15m")
+    900.0
+    >>> parse_duration("4w")
+    2419200.0
+    >>> parse_duration("6M") == parse_duration("6mo")
+    True
+    """
+    m = _REL_RE.match(spec.strip())
+    if not m:
+        raise ValueError(f"cannot parse duration {spec!r} (try 15m, 2h, 30d, 4w, 6M)")
+    qty, unit = m.group(1), m.group(2)
+    # Case matters only for the single-letter m/M ambiguity.
+    if unit not in _UNITS:
+        lowered = unit.lower()
+        if lowered in _UNITS and len(lowered) > 1:
+            unit = lowered
+        else:
+            raise ValueError(
+                f"unknown time unit {unit!r} in {spec!r} "
+                "(s=seconds, m=minutes, h=hours, d=days, w=weeks, M=months, y=years)"
+            )
+    return float(qty) * _UNITS[unit]
+
+
+def parse_when(spec: str, *, now: float, end: bool = False) -> float:
+    """Parse a point in time into epoch seconds.
+
+    Accepts 'now', an absolute 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM[:SS]' in local
+    time, or a relative duration meaning "that long before now".  With end=True
+    a bare date means the *end* of that day.
+    """
+    spec = spec.strip()
+    if spec in ("now", ""):
+        return now
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", spec):
+        d = datetime.fromisoformat(spec).astimezone()
+        if end:
+            d += timedelta(days=1)
+        return d.timestamp()
+    if re.match(r"^\d{4}-\d{2}-\d{2}[T ]", spec):
+        return datetime.fromisoformat(spec.replace(" ", "T")).astimezone().timestamp()
+    return now - parse_duration(spec)
+
+
+def parse_ts(s: object) -> float | None:
+    """ISO-8601 (with trailing Z) -> epoch seconds, or None if unparseable."""
+    if not isinstance(s, str):
+        return None
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def day(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+
+
+# --------------------------------------------------------------------------
+# 2. formatting
+# --------------------------------------------------------------------------
+
+
+def fmt_tokens(n: int | None, approx: bool = False) -> str:
+    """Human-readable token count.
+
+    >>> fmt_tokens(431), fmt_tokens(12345), fmt_tokens(612400000)
+    ('431', '12.3k', '612.4M')
+    """
+    if n is None:
+        return NODATA
+    if n == 0:
+        return ZERO
+    if n < 1000:
+        s = str(n)
+    elif n < 1_000_000:
+        s = f"{n / 1e3:.1f}k"
+    elif n < 1_000_000_000:
+        s = f"{n / 1e6:.1f}M"
+    else:
+        s = f"{n / 1e9:.2f}B"
+    return s + (APPROX if approx else "")
+
+
+def fmt_count(n: int | None, approx: bool = False) -> str:
+    if n is None:
+        return NODATA
+    if n == 0:
+        return ZERO
+    return str(n) + (APPROX if approx else "")
+
+
+TIME_FORMATS = ("clock", "hours", "hms")
+
+
+def fmt_duration(sec: float | None, approx: bool = False, style: str = "clock") -> str:
+    """Human-readable duration.
+
+    The default is h:mm, because it is the only one of these that stays
+    monotonic: digit count alone ranks the column, so 661:06 cannot be
+    mistaken for less than 35:53.  Mixed-unit forms lose that -- 1h20m reads
+    as smaller than 35m53s until you check the units -- which is why 'hms' is
+    no longer the default.
+
+    >>> fmt_duration(47), fmt_duration(2292), fmt_duration(2380006)
+    ('0:00', '0:38', '661:06')
+    >>> fmt_duration(2380006, style="hours"), fmt_duration(2380006, style="hms")
+    ('661.1', '661h06m')
+    """
+    if sec is None:
+        return NODATA
+    sec = int(sec)
+    if sec <= 0:
+        return ZERO
+    if style == "hours":
+        s = f"{sec / 3600:.1f}"
+    elif style == "hms":
+        if sec < 60:
+            s = f"{sec}s"
+        elif sec < 3600:
+            s = f"{sec // 60}m{sec % 60:02d}s"
+        else:
+            s = f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+    else:
+        s = f"{sec // 3600}:{(sec % 3600) // 60:02d}"
+    return s + (APPROX if approx else "")
+
+
+def fmt_sessions(tier1: int, tier2: int) -> str:
+    """'18' when every session has a transcript, '18/31' when only 18 do."""
+    if tier2 == 0:
+        return str(tier1) if tier1 else ZERO
+    head = str(tier1) if tier1 else NODATA
+    return f"{head}/{tier1 + tier2}"
+
+
+def parse_size(spec: str) -> int:
+    """'5M' -> 5000000, for --threshold."""
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kKmMgGbB]?)$", spec.strip())
+    if not m:
+        raise ValueError(f"cannot parse token count {spec!r} (try 500k, 5M)")
+    mult = {"": 1, "k": 1e3, "K": 1e3, "m": 1e6, "M": 1e6, "g": 1e9, "G": 1e9,
+            "b": 1e9, "B": 1e9}[m.group(2)]
+    return int(float(m.group(1)) * mult)
+
+
+# --------------------------------------------------------------------------
+# 3. data model
+# --------------------------------------------------------------------------
+
+
+def merge_intervals(iv: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Merge overlapping [start, end] intervals."""
+    if not iv:
+        return []
+    out: list[tuple[float, float]] = []
+    for a, b in sorted(iv):
+        if out and a <= out[-1][1]:
+            if b > out[-1][1]:
+                out[-1] = (out[-1][0], b)
+        else:
+            out.append((a, b))
+    return out
+
+
+def total_len(iv: Sequence[tuple[float, float]]) -> float:
+    return sum(b - a for a, b in iv)
+
+
+@dataclass(slots=True)
+class SessionStat:
+    session_id: str
+    cwd: str
+    tier: int = 1
+    all_cwds: tuple[str, ...] = ()
+    encoded_dir: str = ""
+    title: str | None = None
+    first_ts: float = 0.0
+    last_ts: float = 0.0
+    prompts: int = 0
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    contexts: list[int] = field(default_factory=list)
+    active_intervals: list[tuple[float, float]] = field(default_factory=list)
+    models: Counter = field(default_factory=Counter)
+    subagent_files: int = 0
+    assistant_lines: int = 0  # pre-dedupe; feeds the --self-check canary
+    turn_duration_ms: int = 0
+    partial: bool = False
+
+    @property
+    def wall(self) -> float:
+        return self.last_ts - self.first_ts
+
+    @property
+    def active(self) -> float:
+        return total_len(self.active_intervals)
+
+    @property
+    def peak_context(self) -> int:
+        return max(self.contexts, default=0)
+
+    @property
+    def context_total(self) -> int:
+        return sum(self.contexts)
+
+
+@dataclass(slots=True)
+class Agg:
+    """Cumulative accumulator for one tree node (includes all descendants)."""
+
+    tier1_sessions: int = 0
+    tier2_sessions: int = 0
+    prompts: int = 0
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+    context_total: int = 0
+    peak_context: int = 0
+    wall_sum: float = 0.0
+    active_sum: float = 0.0
+    wall_intervals: list[tuple[float, float]] = field(default_factory=list)
+    active_intervals: list[tuple[float, float]] = field(default_factory=list)
+    # Per-request context sizes, for the median.  If the corpus ever grows two
+    # orders of magnitude, swap this for a Counter bucketed to 1k tokens and
+    # compute the median from the histogram.
+    contexts: list[int] = field(default_factory=list)
+    models: Counter = field(default_factory=Counter)
+    own_sessions: int = 0  # sessions whose cwd is exactly this node
+
+    def add(self, s: SessionStat, own: bool = False) -> None:
+        if s.tier == 1:
+            self.tier1_sessions += 1
+        else:
+            self.tier2_sessions += 1
+        if own:
+            self.own_sessions += 1
+        self.prompts += s.prompts
+        self.requests += s.requests
+        self.input_tokens += s.input_tokens
+        self.output_tokens += s.output_tokens
+        self.cache_read_tokens += s.cache_read_tokens
+        self.cache_creation_tokens += s.cache_creation_tokens
+        self.context_total += s.context_total
+        self.peak_context = max(self.peak_context, s.peak_context)
+        self.wall_sum += s.wall
+        self.active_sum += s.active
+        self.wall_intervals.append((s.first_ts, s.last_ts))
+        self.active_intervals.extend(s.active_intervals)
+        self.contexts.extend(s.contexts)
+        self.models.update(s.models)
+
+    @property
+    def sessions(self) -> int:
+        return self.tier1_sessions + self.tier2_sessions
+
+    @property
+    def approx(self) -> bool:
+        """True when tier-2 data contributed, i.e. figures are undercounts."""
+        return self.tier2_sessions > 0
+
+    def median_context(self) -> int:
+        return int(statistics.median(self.contexts)) if self.contexts else 0
+
+    def wall(self, overlap: str) -> float:
+        if overlap == "union":
+            return total_len(merge_intervals(self.wall_intervals))
+        return self.wall_sum
+
+    def active(self, overlap: str) -> float:
+        if overlap == "union":
+            return total_len(merge_intervals(self.active_intervals))
+        return self.active_sum
+
+
+@dataclass
+class Window:
+    start: float
+    end: float
+
+    def contains(self, ts: float) -> bool:
+        return self.start <= ts < self.end
+
+
+@dataclass
+class ScanCounters:
+    files: int = 0
+    lines: int = 0
+    malformed: int = 0
+    no_timestamp: int = 0
+    skipped_by_mtime: int = 0
+    sessions_out_of_window: int = 0
+    unreadable: list[tuple[str, str]] = field(default_factory=list)
+    multi_cwd_sessions: int = 0
+    inverted_ts_sessions: int = 0
+    worst_backward_jump: float = 0.0
+    assistant_lines: int = 0
+    distinct_requests: int = 0
+    missing_message_id: int = 0
+    usage_divergence: int = 0
+    multi_iteration: int = 0
+    oldest_ts: float | None = None
+    newest_ts: float | None = None
+
+    def note_ts(self, ts: float) -> None:
+        if self.oldest_ts is None or ts < self.oldest_ts:
+            self.oldest_ts = ts
+        if self.newest_ts is None or ts > self.newest_ts:
+            self.newest_ts = ts
+
+
+# --------------------------------------------------------------------------
+# 4. scanning
+# --------------------------------------------------------------------------
+
+
+def resolve_config_dir(cli_value: str | None) -> Path:
+    if cli_value:
+        p = Path(cli_value).expanduser()
+    elif os.environ.get("CLAUDE_CONFIG_DIR"):
+        p = Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser()
+    else:
+        p = Path.home() / ".claude"
+    if not (p / "projects").is_dir():
+        die(
+            f"no projects/ directory under {p}\n"
+            f"       (set --config-dir or $CLAUDE_CONFIG_DIR)"
+        )
+    return p
+
+
+def iter_sessions(projects: Path) -> Iterator[tuple[str, str, Path | None, list[Path]]]:
+    """Yield (session_id, encoded_dir_name, main_transcript, subagent_files).
+
+    The encoded directory name is lossy and can alias two different real
+    working directories onto one name, so it is never decoded -- it is carried
+    only for diagnostics.  Real attribution comes from each line's `cwd`.
+    """
+    for pdir in sorted(projects.iterdir()):
+        if not pdir.is_dir():
+            continue
+        seen: set[str] = set()
+        for f in sorted(pdir.glob("*.jsonl")):
+            sid = f.stem
+            seen.add(sid)
+            subs = sorted((pdir / sid / "subagents").glob("*.jsonl"))
+            yield sid, pdir.name, f, subs
+        # Subagent directories whose parent transcript was deleted.
+        for sub in sorted(pdir.glob("*/subagents")):
+            sid = sub.parent.name
+            if sid not in seen:
+                yield sid, pdir.name, None, sorted(sub.glob("*.jsonl"))
+
+
+class _State:
+    """Mutable per-session accumulator used while streaming lines."""
+
+    __slots__ = (
+        "timestamps", "cwd_order", "cwd_any", "title", "prompts",
+        "seen", "out_by_key", "usage_by_key", "contexts", "models",
+        "assistant_lines", "turn_ms", "partial", "any_line",
+    )
+
+    def __init__(self) -> None:
+        self.timestamps: list[float] = []
+        self.cwd_order: list[str] = []
+        self.cwd_any: str | None = None
+        self.title: str | None = None
+        self.prompts = 0
+        self.seen: set[str] = set()
+        self.out_by_key: dict[str, int] = {}
+        self.usage_by_key: dict[str, tuple[int, int, int]] = {}
+        self.contexts: list[int] = []
+        self.models: Counter = Counter()
+        self.assistant_lines = 0
+        self.turn_ms = 0
+        self.partial = False
+        self.any_line = False
+
+
+def _scan_file(path: Path, st: _State, *, win: Window, opts, cnt: ScanCounters) -> None:
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError as e:
+        cnt.unreadable.append((str(path), str(e)))
+        return
+    cnt.files += 1
+    with fh:
+        for lineno, line in enumerate(fh, 1):
+            if not line.strip():
+                continue
+            cnt.lines += 1
+            try:
+                d = json.loads(line)
+            except ValueError:
+                # Expected: a live session may be mid-append, leaving the last
+                # line truncated.  Count it, never crash.
+                cnt.malformed += 1
+                if opts.warn:
+                    warn(f"{path}:{lineno}: malformed JSON")
+                continue
+            if not isinstance(d, dict):
+                cnt.malformed += 1
+                continue
+
+            t = d.get("type")
+
+            # Bookkeeping lines carry no timestamp.  The session title is the
+            # only one worth keeping, and it belongs to the session as a whole
+            # rather than to the window, so it is recorded unconditionally.
+            if t == "ai-title":
+                st.title = d.get("aiTitle") or st.title
+                continue
+
+            raw_ts = d.get("timestamp")
+            if raw_ts is None:
+                continue
+            ts = parse_ts(raw_ts)
+            if ts is None:
+                cnt.no_timestamp += 1
+                continue
+
+            st.any_line = True
+            cnt.note_ts(ts)
+            cwd = d.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                st.cwd_any = cwd
+
+            if not win.contains(ts):
+                st.partial = True
+                if not opts.whole_sessions:
+                    continue
+
+            st.timestamps.append(ts)
+            if isinstance(cwd, str) and cwd:
+                if not st.cwd_order or st.cwd_order[-1] != cwd:
+                    st.cwd_order.append(cwd)
+
+            if t == "user":
+                origin = d.get("origin")
+                if isinstance(origin, dict) and origin.get("kind") == "human":
+                    st.prompts += 1
+                continue
+
+            if t == "system":
+                if d.get("subtype") == "turn_duration":
+                    st.turn_ms += int(d.get("durationMs") or 0)
+                continue
+
+            if t != "assistant":
+                continue
+
+            msg = d.get("message")
+            if not isinstance(msg, dict):
+                continue
+            model = msg.get("model")
+            if model == "<synthetic>":
+                continue
+            st.assistant_lines += 1
+            cnt.assistant_lines += 1
+            usage = msg.get("usage")
+            if not isinstance(usage, dict):
+                continue
+
+            # One API response is written as several transcript lines -- one
+            # per content block (thinking / text / tool_use) -- each repeating
+            # the identical usage object.  Deduping on message.id is the
+            # difference between right and 2x too high.
+            mid = msg.get("id")
+            if isinstance(mid, str) and mid:
+                key = mid
+            else:
+                cnt.missing_message_id += 1
+                key = "uuid:" + str(d.get("uuid"))
+
+            out = int(usage.get("output_tokens") or 0)
+            if key in st.seen:
+                # Repeat block for a response already counted.  Only
+                # output_tokens may legitimately differ (a partial count
+                # written before the final one), so take the maximum.
+                if out > st.out_by_key[key]:
+                    st.out_by_key[key] = out
+                continue
+
+            inp = int(usage.get("input_tokens") or 0)
+            cr = int(usage.get("cache_read_input_tokens") or 0)
+            cc = int(usage.get("cache_creation_input_tokens") or 0)
+
+            iters = usage.get("iterations")
+            if isinstance(iters, list) and len(iters) > 1:
+                # Would mean cache_read is a sum across iterations, inflating
+                # peak context.  Never observed; flagged rather than guessed at.
+                cnt.multi_iteration += 1
+
+            st.seen.add(key)
+            st.out_by_key[key] = out
+            st.usage_by_key[key] = (inp, cr, cc)
+            st.contexts.append(inp + cr + cc)
+            if isinstance(model, str):
+                st.models[model] += 1
+
+
+def scan_session(
+    sid: str,
+    encoded_dir: str,
+    main: Path | None,
+    subs: list[Path],
+    *,
+    win: Window,
+    opts,
+    cnt: ScanCounters,
+) -> SessionStat | None:
+    files = ([main] if main else []) + ([] if opts.no_subagents else subs)
+    if not files:
+        return None
+
+    st = _State()
+    for path in files:
+        # Every line in this file predates the window.  One day of slack
+        # absorbs the clock skew that 82% of these files exhibit.
+        if not opts.no_mtime_skip and not opts.whole_sessions:
+            try:
+                if path.stat().st_mtime < win.start - 86400:
+                    cnt.skipped_by_mtime += 1
+                    continue
+            except OSError:
+                pass
+        _scan_file(path, st, win=win, opts=opts, cnt=cnt)
+
+    if not st.timestamps:
+        if st.any_line:
+            cnt.sessions_out_of_window += 1
+        return None
+
+    # 82% of sessions contain backward timestamp jumps, so file order is not
+    # chronological order.  Sorting is mandatory, not defensive.
+    ordered = sorted(st.timestamps)
+    if ordered != st.timestamps:
+        cnt.inverted_ts_sessions += 1
+        worst = max(
+            (a - b for a, b in zip(st.timestamps, st.timestamps[1:]) if a > b),
+            default=0.0,
+        )
+        cnt.worst_backward_jump = max(cnt.worst_backward_jump, worst)
+        if opts.warn and worst:
+            # These jumps are usually seconds; h:mm would round them to 0:00.
+            warn(f"{sid}: timestamps go backwards by up to "
+                 f"{fmt_duration(worst, style='hms')}")
+
+    intervals: list[tuple[float, float]] = []
+    start = prev = ordered[0]
+    for ts in ordered[1:]:
+        if ts - prev > opts.idle_gap:
+            intervals.append((start, prev))
+            start = ts
+        prev = ts
+    intervals.append((start, prev))
+
+    if len(st.cwd_order) > 1:
+        cnt.multi_cwd_sessions += 1
+        if opts.warn:
+            warn(f"{sid}: {len(st.cwd_order)} working directories, using {st.cwd_order[0]}")
+
+    cwd = st.cwd_order[0] if st.cwd_order else (st.cwd_any or "<unknown>")
+    cnt.distinct_requests += len(st.seen)
+
+    totals = [0, 0, 0]
+    for inp, cr, cc in st.usage_by_key.values():
+        totals[0] += inp
+        totals[1] += cr
+        totals[2] += cc
+
+    return SessionStat(
+        session_id=sid,
+        cwd=norm_path(cwd),
+        tier=1,
+        all_cwds=tuple(st.cwd_order),
+        encoded_dir=encoded_dir,
+        title=st.title,
+        first_ts=ordered[0],
+        last_ts=ordered[-1],
+        prompts=st.prompts,
+        requests=len(st.seen),
+        input_tokens=totals[0],
+        cache_read_tokens=totals[1],
+        cache_creation_tokens=totals[2],
+        output_tokens=sum(st.out_by_key.values()),
+        contexts=st.contexts,
+        active_intervals=intervals,
+        models=st.models,
+        subagent_files=len(subs),
+        assistant_lines=st.assistant_lines,
+        turn_duration_ms=st.turn_ms,
+        partial=st.partial,
+    )
+
+
+def collect_sessions(cfg: Path, win: Window, opts) -> tuple[list[SessionStat], ScanCounters]:
+    cnt = ScanCounters()
+    out: list[SessionStat] = []
+    for sid, enc, main, subs in iter_sessions(cfg / "projects"):
+        s = scan_session(sid, enc, main, subs, win=win, opts=opts, cnt=cnt)
+        if s is not None:
+            out.append(s)
+    return out, cnt
+
+
+# A slash command, as opposed to a prompt that merely starts with a path.
+# '/code-review high' matches; '/home/you/src/foo' does not (the second slash
+# is not part of a command name).
+_SLASH_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_:-]*(?:\s|$)")
+
+
+def scan_history(
+    cfg: Path, win: Window, covered: set[str], opts, cnt: ScanCounters
+) -> list[SessionStat]:
+    """Tier 2: reconstruct sessions from history.jsonl for the period where
+    transcripts have already been cleaned up.
+
+    Slash commands are dropped because they never produce a human user line in
+    a transcript, so including them here would make the two tiers count
+    different things.
+    """
+    path = cfg / "history.jsonl"
+    if not path.exists():
+        return []
+
+    by_session: dict[str, list[tuple[float, str]]] = defaultdict(list)
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError as e:
+        cnt.unreadable.append((str(path), str(e)))
+        return []
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                cnt.malformed += 1
+                continue
+            if not isinstance(d, dict):
+                cnt.malformed += 1
+                continue
+            sid = d.get("sessionId")
+            proj = d.get("project")
+            raw = d.get("timestamp")
+            if not isinstance(sid, str) or not isinstance(proj, str):
+                continue
+            if not isinstance(raw, (int, float)):
+                continue
+            ts = raw / 1000.0
+            if not win.contains(ts):
+                continue
+            display = d.get("display")
+            if isinstance(display, str) and _SLASH_RE.match(display.lstrip()):
+                continue
+            by_session[sid].append((ts, norm_path(proj)))
+
+    out: list[SessionStat] = []
+    for sid, entries in by_session.items():
+        if sid in covered:
+            # Tier 1 has the real thing; never blend tiers within a session.
+            continue
+        entries.sort()
+        stamps = [t for t, _ in entries]
+        intervals: list[tuple[float, float]] = []
+        start = prev = stamps[0]
+        for ts in stamps[1:]:
+            if ts - prev > opts.idle_gap:
+                intervals.append((start, prev))
+                start = ts
+            prev = ts
+        intervals.append((start, prev))
+        out.append(
+            SessionStat(
+                session_id=sid,
+                cwd=entries[0][1],
+                tier=2,
+                all_cwds=tuple(dict.fromkeys(p for _, p in entries)),
+                first_ts=stamps[0],
+                last_ts=stamps[-1],
+                prompts=len(entries),
+                active_intervals=intervals,
+            )
+        )
+    return out
+
+
+# --------------------------------------------------------------------------
+# 5. tree
+# --------------------------------------------------------------------------
+
+
+def norm_path(p: str) -> str:
+    """Collapse duplicate and trailing slashes.  Symlinks are deliberately not
+    resolved: the recorded cwd is the path the user actually typed."""
+    if not p:
+        return "<unknown>"
+    if not p.startswith("/"):
+        return p
+    s = str(PurePosixPath(p))
+    return s
+
+
+def common_root(paths: Iterable[str]) -> str:
+    ps = [p for p in paths if p.startswith("/")]
+    if not ps:
+        return "/"
+    try:
+        return norm_path(os.path.commonpath(ps))
+    except ValueError:
+        return "/"
+
+
+def ancestors(path: str, stop: str) -> Iterator[str]:
+    """Yield path, then each parent, up to and including stop."""
+    if not is_under(path, stop):
+        return
+    cur = PurePosixPath(path)
+    end = PurePosixPath(stop)
+    while True:
+        yield str(cur)
+        if cur == end or cur == cur.parent:
+            return
+        cur = cur.parent
+
+
+def is_under(path: str, root: str) -> bool:
+    if path == root:
+        return True
+    return path.startswith(root.rstrip("/") + "/")
+
+
+def node_depth(path: str, root: str) -> int:
+    if path == root:
+        return 0
+    return len(PurePosixPath(path).parts) - len(PurePosixPath(root).parts)
+
+
+def build_tree(
+    sessions: Sequence[SessionStat], roots: list[str] | None
+) -> tuple[list[str], dict[str, Agg], int]:
+    """Accumulate each session at its own cwd, then walk path prefixes upward.
+
+    Depth filtering happens at render time so the printed numbers stay
+    cumulative regardless of -d.
+
+    Returns the roots used, the tree, and the number of sessions that fell
+    outside them.  That count is only ever non-zero when the user named
+    explicit paths -- an auto-detected root is a common ancestor of every cwd,
+    so nothing can lie outside it.
+    """
+    if roots:
+        use_roots = [norm_path(r) for r in roots]
+    else:
+        use_roots = [common_root(s.cwd for s in sessions)] if sessions else ["/"]
+
+    tree: dict[str, Agg] = defaultdict(Agg)
+    excluded = 0
+    for s in sessions:
+        root = next((r for r in use_roots if is_under(s.cwd, r)), None)
+        if root is None:
+            excluded += 1
+            continue
+        first = True
+        for node in ancestors(s.cwd, root):
+            tree[node].add(s, own=first)
+            first = False
+    return use_roots, dict(tree), excluded
+
+
+def child_index(tree: dict[str, Agg]) -> dict[str, list[str]]:
+    """Direct children of each node.  build_tree records every ancestor of
+    every cwd, so the chain from a leaf up to the root has no gaps."""
+    kids: dict[str, list[str]] = defaultdict(list)
+    for p in tree:
+        parent = str(PurePosixPath(p).parent)
+        if parent != p and parent in tree:
+            kids[parent].append(p)
+    return kids
+
+
+def visible_nodes(tree: dict[str, Agg], roots: list[str], collapse: bool) -> set[str]:
+    """Drop pass-through directories: a node with no sessions of its own and
+    exactly one child carries the same numbers as that child, so printing it
+    adds a row and no information.  Genuine branch points and the roots
+    always stay."""
+    if not collapse:
+        return set(tree)
+    kids = child_index(tree)
+    return {
+        p for p in tree
+        if p in roots or tree[p].own_sessions or len(kids.get(p, ())) != 1
+    }
+
+
+def effective_depth(path: str, root: str, visible: set[str]) -> int:
+    """Depth counted in visible nodes only, so -d stays meaningful once
+    pass-through directories are collapsed away."""
+    return sum(1 for a in ancestors(path, root) if a != path and a in visible)
+
+
+def select_nodes(
+    tree: dict[str, Agg],
+    roots: list[str],
+    opts,
+) -> list[tuple[str, Agg]]:
+    max_depth = 0 if opts.summarize else opts.max_depth
+    visible = visible_nodes(tree, roots, not opts.no_collapse)
+    rows: list[tuple[str, Agg, int]] = []
+    for path, agg in tree.items():
+        root = next((r for r in roots if is_under(path, r)), None)
+        if root is None or path not in visible:
+            continue
+        depth = effective_depth(path, root, visible)
+        if max_depth is not None and depth > max_depth:
+            continue
+        if opts.threshold and agg.context_total < opts.threshold:
+            continue
+        rows.append((path, agg, depth))
+
+    keys = {
+        "path": lambda r: r[0],
+        "sessions": lambda r: r[1].sessions,
+        "prompts": lambda r: r[1].prompts,
+        "wall": lambda r: r[1].wall(opts.overlap),
+        "active": lambda r: r[1].active(opts.overlap),
+        "tokens": lambda r: r[1].context_total,
+        "output": lambda r: r[1].output_tokens,
+        "peak": lambda r: r[1].peak_context,
+        "median": lambda r: r[1].median_context(),
+    }
+    numeric = opts.sort != "path"
+    rows.sort(key=keys[opts.sort], reverse=numeric)
+    if opts.reverse:
+        rows.reverse()
+    return rows
+
+
+# --------------------------------------------------------------------------
+# 6. rendering
+# --------------------------------------------------------------------------
+
+COLUMNS = [
+    ("SESSIONS", 9),
+    ("PROMPTS", 8),
+    ("WALL", 9),
+    ("ACTIVE", 9),
+    ("TOKENS", 10),
+    ("OUTPUT", 9),
+    ("PEAK-CTX", 10),
+    ("MED-CTX", 9),
+]
+
+
+def columns(opts) -> list[tuple[str, int]]:
+    """h:mm and h00m carry their own unit; a bare decimal does not, so the
+    hours format labels it in the header."""
+    if opts.time_format != "hours":
+        return COLUMNS
+    return [(f"{h}(h)" if h in ("WALL", "ACTIVE") else h, w) for h, w in COLUMNS]
+
+
+def row_cells(agg: Agg, opts) -> list[str]:
+    approx = agg.approx
+    has_t1 = agg.tier1_sessions > 0
+    if opts.raw:
+        return [
+            f"{agg.tier1_sessions}/{agg.sessions}",
+            str(agg.prompts),
+            str(int(agg.wall(opts.overlap))),
+            str(int(agg.active(opts.overlap))),
+            str(agg.context_total) if has_t1 else "",
+            str(agg.output_tokens) if has_t1 else "",
+            str(agg.peak_context) if has_t1 else "",
+            str(agg.median_context()) if has_t1 else "",
+        ]
+    return [
+        fmt_sessions(agg.tier1_sessions, agg.tier2_sessions),
+        fmt_count(agg.prompts),
+        fmt_duration(agg.wall(opts.overlap), approx, opts.time_format),
+        fmt_duration(agg.active(opts.overlap), approx, opts.time_format),
+        fmt_tokens(agg.context_total if has_t1 else None),
+        fmt_tokens(agg.output_tokens if has_t1 else None),
+        fmt_tokens(agg.peak_context if has_t1 else None),
+        fmt_tokens(agg.median_context() if has_t1 else None),
+    ]
+
+
+def render_text(
+    rows: list[tuple[str, Agg, int]],
+    sessions_by_dir: dict[str, list[SessionStat]],
+    opts,
+    out=sys.stdout,
+) -> None:
+    cols = columns(opts)
+    widths = [w for _, w in cols]
+    if rows and not opts.no_header:
+        head = " ".join(h.rjust(w) for h, w in cols)
+        print(f"{head}  PATH", file=out)
+
+    def emit(path: str, agg: Agg, indent: str = "") -> None:
+        cells = row_cells(agg, opts)
+        line = " ".join(c.rjust(w) for c, w in zip(cells, widths))
+        print(f"{line}  {indent}{path}", file=out)
+
+    for path, agg, _ in rows:
+        emit(path, agg)
+        if opts.all:
+            for s in sorted(sessions_by_dir.get(path, []), key=lambda x: x.first_ts):
+                one = Agg()
+                one.add(s, own=True)
+                mark = "~" if s.partial else " "
+                label = f"{mark}{s.session_id[:8]}"
+                if s.title:
+                    label += f"  {s.title}"
+                emit(label, one, indent="  ")
+
+
+def render_json(
+    roots: list[str],
+    rows: list[tuple[str, Agg, int]],
+    excluded: int,
+    sessions: list[SessionStat],
+    cfg: Path,
+    win: Window,
+    cnt: ScanCounters,
+    opts,
+    out=sys.stdout,
+) -> None:
+    def node(path: str, agg: Agg, depth: int) -> dict:
+        has_t1 = agg.tier1_sessions > 0
+        return {
+            "path": path,
+            "depth": depth,
+            "sessions": agg.sessions,
+            "tier1_sessions": agg.tier1_sessions,
+            "tier2_sessions": agg.tier2_sessions,
+            # Sessions whose cwd is exactly this directory, as opposed to one
+            # of its descendants.  sessions == own_sessions + sum(children).
+            "own_sessions": agg.own_sessions,
+            "prompts": agg.prompts,
+            "requests": agg.requests,
+            "wall_seconds": agg.wall(opts.overlap),
+            "active_seconds": agg.active(opts.overlap),
+            "input_tokens": agg.input_tokens if has_t1 else None,
+            "output_tokens": agg.output_tokens if has_t1 else None,
+            "cache_read_tokens": agg.cache_read_tokens if has_t1 else None,
+            "cache_creation_tokens": agg.cache_creation_tokens if has_t1 else None,
+            "context_tokens": agg.context_total if has_t1 else None,
+            "peak_context": agg.peak_context if has_t1 else None,
+            "median_context": agg.median_context() if has_t1 else None,
+            "models": dict(agg.models),
+        }
+
+    doc = {
+        "ccdu_version": __version__,
+        "generated_at": iso(now_ts()),
+        "config_dir": str(cfg),
+        "window": {
+            "since": iso(win.start),
+            "until": iso(win.end),
+            "idle_gap_seconds": opts.idle_gap,
+            "whole_sessions": opts.whole_sessions,
+            "overlap": opts.overlap,
+        },
+        "roots": roots,
+        "scan": {
+            "files": cnt.files,
+            "lines": cnt.lines,
+            "malformed": cnt.malformed,
+            "skipped_by_mtime": cnt.skipped_by_mtime,
+            "sessions_in_window": len(sessions),
+            "sessions_out_of_window": cnt.sessions_out_of_window,
+            "sessions_outside_roots": excluded,
+            "assistant_lines": cnt.assistant_lines,
+            "distinct_requests": cnt.distinct_requests,
+            "oldest_transcript": iso(cnt.oldest_ts),
+        },
+        "nodes": [node(p, a, d) for p, a, d in rows],
+    }
+    if opts.all:
+        doc["sessions"] = [
+            {
+                "session_id": s.session_id,
+                "tier": s.tier,
+                "cwd": s.cwd,
+                "all_cwds": list(s.all_cwds),
+                "title": s.title,
+                "first": iso(s.first_ts),
+                "last": iso(s.last_ts),
+                "wall_seconds": s.wall,
+                "active_seconds": s.active,
+                "prompts": s.prompts,
+                "requests": s.requests,
+                "input_tokens": s.input_tokens,
+                "output_tokens": s.output_tokens,
+                "cache_read_tokens": s.cache_read_tokens,
+                "cache_creation_tokens": s.cache_creation_tokens,
+                "context_tokens": s.context_total,
+                "peak_context": s.peak_context,
+                "median_context": int(statistics.median(s.contexts)) if s.contexts else 0,
+                "models": dict(s.models),
+                "partial": s.partial,
+            }
+            for s in sorted(sessions, key=lambda x: x.first_ts)
+        ]
+    json.dump(doc, out, indent=2, sort_keys=False)
+    out.write("\n")
+
+
+def render_csv(rows: list[tuple[str, Agg, int]], opts, out=sys.stdout) -> None:
+    w = csv.writer(out)
+    w.writerow([
+        "path", "depth", "sessions", "tier1_sessions", "tier2_sessions",
+        "own_sessions", "prompts",
+        "requests", "wall_seconds", "active_seconds", "input_tokens",
+        "output_tokens", "cache_read_tokens", "cache_creation_tokens",
+        "context_tokens", "peak_context", "median_context",
+    ])
+    for path, agg, depth in rows:
+        w.writerow([
+            path, depth, agg.sessions, agg.tier1_sessions, agg.tier2_sessions,
+            agg.own_sessions,
+            agg.prompts, agg.requests, int(agg.wall(opts.overlap)),
+            int(agg.active(opts.overlap)), agg.input_tokens, agg.output_tokens,
+            agg.cache_read_tokens, agg.cache_creation_tokens,
+            agg.context_total, agg.peak_context, agg.median_context(),
+        ])
+
+
+# --------------------------------------------------------------------------
+# 7. self-check
+# --------------------------------------------------------------------------
+
+
+def self_check(
+    sessions: list[SessionStat],
+    roots: list[str],
+    tree: dict[str, Agg],
+    cnt: ScanCounters,
+    opts,
+) -> int:
+    """Internal invariants only.  Nothing here depends on the shape of any
+    file ccdu does not itself produce, so it stays valid as the transcript
+    format drifts."""
+    failures = 0
+
+    def check(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        status = "ok  " if ok else "FAIL"
+        if not ok:
+            failures += 1
+        print(f"  [{status}] {label}{('  ' + detail) if detail else ''}")
+
+    print("ccdu self-check")
+
+    # Tree conservation: a node equals its own sessions plus its children's.
+    worst = None
+    for root in roots:
+        for path, agg in tree.items():
+            if not is_under(path, root):
+                continue
+            kids = [
+                a for p, a in tree.items()
+                if p != path and is_under(p, path) and node_depth(p, path) == 1
+            ]
+            expect = agg.own_sessions + sum(k.sessions for k in kids)
+            if expect != agg.sessions:
+                worst = (path, agg.sessions, expect)
+                break
+    check(worst is None, "tree conservation (node == own + children)",
+          "" if worst is None else f"{worst[0]}: {worst[1]} != {worst[2]}")
+
+    bad = [s.session_id for s in sessions if s.requests != len(s.contexts)]
+    check(not bad, "requests == len(contexts)", f"{len(bad)} bad" if bad else "")
+
+    bad = [s.session_id for s in sessions if s.active > s.wall + 1e-6]
+    check(not bad, "active <= wall for every session", f"{len(bad)} bad" if bad else "")
+
+    # Dedupe canary.  One API response is written as several transcript lines,
+    # so this ratio is normally well above 1.  A ratio of exactly 1.00 means
+    # either the format changed or the dedupe key stopped matching -- both are
+    # worth knowing, because the failure mode is silently doubled token counts.
+    ratio = (cnt.assistant_lines / cnt.distinct_requests) if cnt.distinct_requests else 0.0
+    print(f"  [info] assistant lines / distinct responses = {ratio:.2f} "
+          f"({cnt.assistant_lines} / {cnt.distinct_requests})")
+    if cnt.distinct_requests and ratio < 1.01:
+        print("         ratio is ~1.00: verify the message.id dedupe still applies")
+
+    # turn_duration measures model + tool time and excludes the user's typing
+    # pauses, so it is not equal to active time -- but a wild divergence means
+    # the idle-gap logic broke.
+    turn = sum(s.turn_duration_ms for s in sessions) / 1000.0
+    act = sum(s.active for s in sessions)
+    if turn and act:
+        r = act / turn
+        print(f"  [info] active / turn_duration = {r:.2f} "
+              f"({fmt_duration(act, style=opts.time_format)} vs "
+              f"{fmt_duration(turn, style=opts.time_format)})")
+        check(0.2 <= r <= 20.0, "active time within 20x of turn_duration", f"ratio {r:.2f}")
+
+    if cnt.multi_iteration:
+        print(f"  [warn] {cnt.multi_iteration} responses had usage.iterations "
+              "longer than 1; peak context may be inflated")
+    if cnt.missing_message_id:
+        print(f"  [warn] {cnt.missing_message_id} assistant lines had no "
+              "message.id and fell back to per-line uuid keying")
+
+    print(f"  {'PASS' if not failures else str(failures) + ' FAILED'}")
+    return failures
+
+
+# --------------------------------------------------------------------------
+# 8. CLI
+# --------------------------------------------------------------------------
+
+
+def warn(msg: str) -> None:
+    print(f"{PROG}: {msg}", file=sys.stderr)
+
+
+def die(msg: str, code: int = 2) -> None:
+    print(f"{PROG}: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def now_ts() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Summarise Claude Code activity per working directory, like du(1).",
+        epilog=(
+            "Time units: s=seconds, m=MINUTES, h=hours, d=days, w=weeks, "
+            "M=months(30d), y=years. Lowercase m is minutes so --idle-gap 15m "
+            "reads naturally; use M or mo for months.\n"
+            "Transcripts are deleted after cleanupPeriodDays (default 30). "
+            "Beyond that horizon ccdu falls back to history.jsonl, which knows "
+            "sessions and prompts but not tokens; those figures are marked with "
+            f"'{APPROX}' and the SESSIONS column shows with-transcript/total."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("paths", nargs="*", metavar="PATH",
+                   help="limit the report to these directory subtrees "
+                        "(default: the deepest common ancestor of all session cwds)")
+    p.add_argument("--config-dir", metavar="DIR",
+                   help="Claude config directory to read "
+                        "(default: $CLAUDE_CONFIG_DIR, else ~/.claude)")
+    p.add_argument("--since", default="4w", metavar="SPEC",
+                   help="start of the window: YYYY-MM-DD, YYYY-MM-DDTHH:MM, "
+                        "or relative such as 4w / 30d / 6M (default: 4w)")
+    p.add_argument("--until", default="now", metavar="SPEC",
+                   help="end of the window, same formats (default: now)")
+
+    depth = p.add_mutually_exclusive_group()
+    depth.add_argument("-d", "--max-depth", type=int, metavar="N",
+                       help="print directories at most N levels below the root; "
+                            "totals always include everything underneath")
+    depth.add_argument("-s", "--summarize", action="store_true",
+                       help="print only one line per report root")
+
+    p.add_argument("-a", "--all", action="store_true",
+                   help="also print one line per session, like du -a")
+    p.add_argument("--idle-gap", default="15m", metavar="DUR",
+                   help="gaps longer than this are idle and excluded from "
+                        "active time (default: 15m)")
+    p.add_argument("--overlap", choices=("sum", "union"), default="sum",
+                   help="combine concurrent sessions in one directory by adding "
+                        "their times (sum) or by merging intervals into real "
+                        "elapsed time (union); default: sum")
+    p.add_argument("--tier", choices=("auto", "1", "both"), default="auto",
+                   help="auto adds history.jsonl rows only when the window "
+                        "predates the oldest surviving transcript; 1 uses "
+                        "transcripts only; both always cross-references")
+    p.add_argument("--whole-sessions", action="store_true",
+                   help="count all activity of any session touching the window, "
+                        "not just its in-window lines")
+    p.add_argument("--no-subagents", action="store_true",
+                   help="ignore subagent (sidechain) transcripts")
+    p.add_argument("--sort", default="path",
+                   choices=("path", "sessions", "prompts", "wall", "active",
+                            "tokens", "output", "peak", "median"),
+                   help="sort key; numeric keys sort descending (default: path)")
+    p.add_argument("-r", "--reverse", action="store_true", help="reverse the sort order")
+    p.add_argument("--no-collapse", action="store_true",
+                   help="keep pass-through directories (those with no sessions of "
+                        "their own and a single child) that are hidden by default")
+    p.add_argument("-t", "--threshold", default="0", metavar="N",
+                   help="omit directories below N tokens (accepts 500k, 5M)")
+
+    fmt = p.add_mutually_exclusive_group()
+    fmt.add_argument("--json", action="store_true", help="emit JSON instead of a table")
+    fmt.add_argument("--csv", action="store_true", help="emit CSV instead of a table")
+
+    p.add_argument("--time-format", choices=TIME_FORMATS, default="clock",
+                   help="clock: h:mm (661:06) -- monotonic, so the column ranks "
+                        "by digit count; hours: decimal hours (661.1); "
+                        "hms: mixed units (661h06m). Default: clock")
+    p.add_argument("--raw", action="store_true",
+                   help="print exact integers and seconds instead of human-readable values")
+    p.add_argument("--no-header", action="store_true", help="omit the column header row")
+    p.add_argument("--self-check", action="store_true",
+                   help="audit internal invariants instead of printing a report")
+    p.add_argument("--warn", action="store_true",
+                   help="report every malformed line, multi-cwd session and "
+                        "out-of-order timestamp to stderr")
+    p.add_argument("--strict", action="store_true",
+                   help="exit non-zero if any line failed to parse")
+    p.add_argument("-q", "--quiet", action="store_true",
+                   help="suppress the horizon banner and scan summary")
+    p.add_argument("--no-mtime-skip", action="store_true",
+                   help="do not use file mtime to skip files older than --since")
+    p.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    opts = build_parser().parse_args(argv)
+    if opts.strict:
+        opts.warn = True
+
+    now = now_ts()
+    try:
+        opts.idle_gap = parse_duration(opts.idle_gap)
+        start = parse_when(opts.since, now=now)
+        end = parse_when(opts.until, now=now, end=True)
+        opts.threshold = parse_size(opts.threshold)
+    except ValueError as e:
+        die(str(e))
+
+    if opts.since not in ("now", "") and not re.match(r"^\d{4}-", opts.since):
+        if now - start < 3600:
+            die(f"--since {opts.since} is under an hour; "
+                "did you mean {0}M or {0}mo (months)?".format(opts.since.rstrip("mM")))
+    if start >= end:
+        die(f"empty window: --since {iso(start)} is not before --until {iso(end)}")
+
+    cfg = resolve_config_dir(opts.config_dir)
+    win = Window(start, end)
+
+    sessions, cnt = collect_sessions(cfg, win, opts)
+
+    # Tier 2 fills in the period where transcripts have already been deleted.
+    horizon = cnt.oldest_ts
+    use_tier2 = opts.tier == "both" or (
+        opts.tier == "auto" and (horizon is None or win.start < horizon - 3600)
+    )
+    tier2: list[SessionStat] = []
+    if use_tier2:
+        covered = {s.session_id for s in sessions}
+        tier2 = scan_history(cfg, win, covered, opts, cnt)
+    all_sessions = sessions + tier2
+
+    roots, tree, excluded = build_tree(all_sessions, opts.paths or None)
+    rows = select_nodes(tree, roots, opts)
+
+    if opts.self_check:
+        return 4 if self_check(sessions, roots, tree, cnt, opts) else 0
+
+    if not opts.quiet and tier2 and horizon is not None:
+        warn(
+            f"transcripts cover {day(horizon)} onward (cleanupPeriodDays defaults to 30);\n"
+            f"       {len(tier2)} of {len(all_sessions)} sessions in this window have no "
+            f"transcript -- shown from\n"
+            f"       history.jsonl, marked '{APPROX}', with no token or context data."
+        )
+
+    if opts.json:
+        render_json(roots, rows, excluded, all_sessions, cfg, win, cnt, opts)
+    elif opts.csv:
+        render_csv(rows, opts)
+    else:
+        by_dir: dict[str, list[SessionStat]] = defaultdict(list)
+        if opts.all:
+            for s in all_sessions:
+                by_dir[s.cwd].append(s)
+        if not rows:
+            warn(f"no sessions under {', '.join(roots)} in this window")
+        render_text(rows, by_dir, opts)
+
+    if not opts.quiet:
+        if excluded:
+            warn(f"{excluded} sessions outside {', '.join(roots)} not counted")
+        bits = []
+        if cnt.malformed:
+            bits.append(f"{cnt.malformed} malformed lines")
+        if cnt.unreadable:
+            bits.append(f"{len(cnt.unreadable)} unreadable files")
+        if bits:
+            warn(f"skipped {', '.join(bits)}"
+                 + ("" if opts.warn else " (use --warn for details)"))
+    if opts.warn:
+        for path, err in cnt.unreadable:
+            warn(f"{path}: {err}")
+
+    if opts.strict and (cnt.malformed or cnt.unreadable):
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

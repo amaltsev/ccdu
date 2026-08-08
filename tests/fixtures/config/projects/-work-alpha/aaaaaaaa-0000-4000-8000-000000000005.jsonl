@@ -1,0 +1,4 @@
+{"mode": "normal", "sessionId": "aaaaaaaa-0000-4000-8000-000000000005", "type": "mode"}
+{"aiTitle": "Fixture: no assistant turns", "sessionId": "aaaaaaaa-0000-4000-8000-000000000005", "type": "ai-title"}
+{"cwd": "/work/alpha", "entrypoint": "cli", "gitBranch": "main", "isSidechain": false, "message": {"content": "[prompt]", "role": "user"}, "origin": {"kind": "human"}, "promptSource": "typed", "sessionId": "aaaaaaaa-0000-4000-8000-000000000005", "timestamp": "2024-03-01T10:00:00.000Z", "type": "user", "userType": "external", "uuid": "aaaaaaaa-uuid-0001", "version": "9.9.9"}
+{"cwd": "/work/alpha", "entrypoint": "cli", "gitBranch": "main", "isSidechain": false, "message": {"content": "[prompt]", "role": "user"}, "origin": {"kind": "human"}, "promptSource": "queued", "sessionId": "aaaaaaaa-0000-4000-8000-000000000005", "timestamp": "2024-03-01T10:01:00.000Z", "type": "user", "userType": "external", "uuid": "aaaaaaaa-uuid-0002", "version": "9.9.9"}

@@ -1,0 +1,3 @@
+{"mode": "normal", "sessionId": "aaaaaaaa-0000-4000-8000-000000000006", "type": "mode"}
+{"aiTitle": "Fixture: single line", "sessionId": "aaaaaaaa-0000-4000-8000-000000000006", "type": "ai-title"}
+{"cwd": "/work/beta", "entrypoint": "cli", "gitBranch": "main", "isSidechain": false, "message": {"content": "[prompt]", "role": "user"}, "origin": {"kind": "human"}, "promptSource": "typed", "sessionId": "aaaaaaaa-0000-4000-8000-000000000006", "timestamp": "2024-03-01T10:00:00.000Z", "type": "user", "userType": "external", "uuid": "aaaaaaaa-uuid-0001", "version": "9.9.9"}

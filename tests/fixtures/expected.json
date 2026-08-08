@@ -1,0 +1,380 @@
+{
+  "ccdu_version": "1.0",
+  "window": {
+    "since": "2020-01-01T08:00:00Z",
+    "until": "2030-01-02T08:00:00Z",
+    "idle_gap_seconds": 900.0,
+    "whole_sessions": false,
+    "overlap": "sum"
+  },
+  "roots": [
+    "/work"
+  ],
+  "scan": {
+    "files": 7,
+    "lines": 43,
+    "malformed": 0,
+    "skipped_by_mtime": 0,
+    "sessions_in_window": 8,
+    "sessions_out_of_window": 0,
+    "sessions_outside_roots": 0,
+    "assistant_lines": 21,
+    "distinct_requests": 10,
+    "oldest_transcript": "2024-03-01T10:00:00Z"
+  },
+  "nodes": [
+    {
+      "path": "/work",
+      "depth": 0,
+      "sessions": 8,
+      "tier1_sessions": 6,
+      "tier2_sessions": 2,
+      "own_sessions": 0,
+      "prompts": 13,
+      "requests": 10,
+      "wall_seconds": 6030.0,
+      "active_seconds": 2610.0,
+      "input_tokens": 19,
+      "output_tokens": 980,
+      "cache_read_tokens": 121000,
+      "cache_creation_tokens": 6800,
+      "context_tokens": 127819,
+      "peak_context": 40502,
+      "median_context": 8602,
+      "models": {
+        "test-model-1": 10
+      }
+    },
+    {
+      "path": "/work/alpha",
+      "depth": 1,
+      "sessions": 3,
+      "tier1_sessions": 3,
+      "tier2_sessions": 0,
+      "own_sessions": 2,
+      "prompts": 5,
+      "requests": 6,
+      "wall_seconds": 3960.0,
+      "active_seconds": 540.0,
+      "input_tokens": 12,
+      "output_tokens": 750,
+      "cache_read_tokens": 99000,
+      "cache_creation_tokens": 6800,
+      "context_tokens": 105812,
+      "peak_context": 40502,
+      "median_context": 13552,
+      "models": {
+        "test-model-1": 6
+      }
+    },
+    {
+      "path": "/work/alpha/api",
+      "depth": 2,
+      "sessions": 1,
+      "tier1_sessions": 1,
+      "tier2_sessions": 0,
+      "own_sessions": 1,
+      "prompts": 2,
+      "requests": 3,
+      "wall_seconds": 3600.0,
+      "active_seconds": 180.0,
+      "input_tokens": 6,
+      "output_tokens": 150,
+      "cache_read_tokens": 29000,
+      "cache_creation_tokens": 300,
+      "context_tokens": 29306,
+      "peak_context": 12102,
+      "median_context": 9102,
+      "models": {
+        "test-model-1": 3
+      }
+    },
+    {
+      "path": "/work/beta",
+      "depth": 1,
+      "sessions": 2,
+      "tier1_sessions": 2,
+      "tier2_sessions": 0,
+      "own_sessions": 2,
+      "prompts": 2,
+      "requests": 2,
+      "wall_seconds": 120.0,
+      "active_seconds": 120.0,
+      "input_tokens": 4,
+      "output_tokens": 120,
+      "cache_read_tokens": 11000,
+      "cache_creation_tokens": 0,
+      "context_tokens": 11004,
+      "peak_context": 6002,
+      "median_context": 5502,
+      "models": {
+        "test-model-1": 2
+      }
+    },
+    {
+      "path": "/work/gamma/tools",
+      "depth": 1,
+      "sessions": 1,
+      "tier1_sessions": 1,
+      "tier2_sessions": 0,
+      "own_sessions": 1,
+      "prompts": 1,
+      "requests": 2,
+      "wall_seconds": 150.0,
+      "active_seconds": 150.0,
+      "input_tokens": 3,
+      "output_tokens": 110,
+      "cache_read_tokens": 11000,
+      "cache_creation_tokens": 0,
+      "context_tokens": 11003,
+      "peak_context": 7002,
+      "median_context": 5501,
+      "models": {
+        "test-model-1": 2
+      }
+    },
+    {
+      "path": "/work/legacy",
+      "depth": 1,
+      "sessions": 2,
+      "tier1_sessions": 0,
+      "tier2_sessions": 2,
+      "own_sessions": 1,
+      "prompts": 5,
+      "requests": 0,
+      "wall_seconds": 1800.0,
+      "active_seconds": 1800.0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null,
+      "cache_creation_tokens": null,
+      "context_tokens": null,
+      "peak_context": null,
+      "median_context": null,
+      "models": {}
+    },
+    {
+      "path": "/work/legacy/old",
+      "depth": 2,
+      "sessions": 1,
+      "tier1_sessions": 0,
+      "tier2_sessions": 1,
+      "own_sessions": 1,
+      "prompts": 2,
+      "requests": 0,
+      "wall_seconds": 600.0,
+      "active_seconds": 600.0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null,
+      "cache_creation_tokens": null,
+      "context_tokens": null,
+      "peak_context": null,
+      "median_context": null,
+      "models": {}
+    }
+  ],
+  "sessions": [
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000090",
+      "tier": 2,
+      "cwd": "/work/legacy",
+      "all_cwds": [
+        "/work/legacy"
+      ],
+      "title": null,
+      "first": "2024-01-31T10:00:00Z",
+      "last": "2024-01-31T10:20:00Z",
+      "wall_seconds": 1200.0,
+      "active_seconds": 1200.0,
+      "prompts": 3,
+      "requests": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "context_tokens": 0,
+      "peak_context": 0,
+      "median_context": 0,
+      "models": {},
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000091",
+      "tier": 2,
+      "cwd": "/work/legacy/old",
+      "all_cwds": [
+        "/work/legacy/old"
+      ],
+      "title": null,
+      "first": "2024-01-31T10:00:00Z",
+      "last": "2024-01-31T10:10:00Z",
+      "wall_seconds": 600.0,
+      "active_seconds": 600.0,
+      "prompts": 2,
+      "requests": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "context_tokens": 0,
+      "peak_context": 0,
+      "median_context": 0,
+      "models": {},
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "tier": 1,
+      "cwd": "/work/alpha",
+      "all_cwds": [
+        "/work/alpha"
+      ],
+      "title": "Fixture: split content blocks",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T10:05:00Z",
+      "wall_seconds": 300.0,
+      "active_seconds": 300.0,
+      "prompts": 1,
+      "requests": 3,
+      "input_tokens": 6,
+      "output_tokens": 600,
+      "cache_read_tokens": 70000,
+      "cache_creation_tokens": 6500,
+      "context_tokens": 76506,
+      "peak_context": 40502,
+      "median_context": 21002,
+      "models": {
+        "test-model-1": 3
+      },
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000005",
+      "tier": 1,
+      "cwd": "/work/alpha",
+      "all_cwds": [
+        "/work/alpha"
+      ],
+      "title": "Fixture: no assistant turns",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T10:01:00Z",
+      "wall_seconds": 60.0,
+      "active_seconds": 60.0,
+      "prompts": 2,
+      "requests": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "context_tokens": 0,
+      "peak_context": 0,
+      "median_context": 0,
+      "models": {},
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000002",
+      "tier": 1,
+      "cwd": "/work/alpha/api",
+      "all_cwds": [
+        "/work/alpha/api"
+      ],
+      "title": "Fixture: unsorted timestamps",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T11:00:00Z",
+      "wall_seconds": 3600.0,
+      "active_seconds": 180.0,
+      "prompts": 2,
+      "requests": 3,
+      "input_tokens": 6,
+      "output_tokens": 150,
+      "cache_read_tokens": 29000,
+      "cache_creation_tokens": 300,
+      "context_tokens": 29306,
+      "peak_context": 12102,
+      "median_context": 9102,
+      "models": {
+        "test-model-1": 3
+      },
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000003",
+      "tier": 1,
+      "cwd": "/work/beta",
+      "all_cwds": [
+        "/work/beta",
+        "/work/beta/sub"
+      ],
+      "title": "Fixture: two working directories",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T10:02:00Z",
+      "wall_seconds": 120.0,
+      "active_seconds": 120.0,
+      "prompts": 1,
+      "requests": 2,
+      "input_tokens": 4,
+      "output_tokens": 120,
+      "cache_read_tokens": 11000,
+      "cache_creation_tokens": 0,
+      "context_tokens": 11004,
+      "peak_context": 6002,
+      "median_context": 5502,
+      "models": {
+        "test-model-1": 2
+      },
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000006",
+      "tier": 1,
+      "cwd": "/work/beta",
+      "all_cwds": [
+        "/work/beta"
+      ],
+      "title": "Fixture: single line",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T10:00:00Z",
+      "wall_seconds": 0.0,
+      "active_seconds": 0.0,
+      "prompts": 1,
+      "requests": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cache_read_tokens": 0,
+      "cache_creation_tokens": 0,
+      "context_tokens": 0,
+      "peak_context": 0,
+      "median_context": 0,
+      "models": {},
+      "partial": false
+    },
+    {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000004",
+      "tier": 1,
+      "cwd": "/work/gamma/tools",
+      "all_cwds": [
+        "/work/gamma/tools"
+      ],
+      "title": "Fixture: subagent sidechain",
+      "first": "2024-03-01T10:00:00Z",
+      "last": "2024-03-01T10:02:30Z",
+      "wall_seconds": 150.0,
+      "active_seconds": 150.0,
+      "prompts": 1,
+      "requests": 2,
+      "input_tokens": 3,
+      "output_tokens": 110,
+      "cache_read_tokens": 11000,
+      "cache_creation_tokens": 0,
+      "context_tokens": 11003,
+      "peak_context": 7002,
+      "median_context": 5501,
+      "models": {
+        "test-model-1": 2
+      },
+      "partial": false
+    }
+  ]
+}
